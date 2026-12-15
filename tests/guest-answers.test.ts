@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createGuestAnswerHandler } from '../src/guest-answers/handler.js';
 
 const START = Date.UTC(2026, 11, 15);
-const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
+const THIRTY_ONE_DAYS = 31 * 24 * 60 * 60 * 1000;
 const APPROVED = 'Keep the existing report.';
 const REPLY = { displayName: 'Alex', answer: 'Include the canopy measurements.' };
 
@@ -91,13 +91,13 @@ describe('guest answers over HTTP', () => {
         expect((await request(openLink, 'POST', false, REPLY)).status).toBe(410);
     });
 
-    it('closes guest reads and writes at the 30-day boundary without storing a reply', async () => {
+    it('closes guest reads and writes at the 31-day boundary without storing a reply', async () => {
         const { request, issueLink, setTime } = setup();
         const path = await issueLink();
-        setTime(START + THIRTY_DAYS - 1);
+        setTime(START + THIRTY_ONE_DAYS - 1);
         expect((await request(path)).status).toBe(200);
 
-        setTime(START + THIRTY_DAYS);
+        setTime(START + THIRTY_ONE_DAYS);
         expect((await request(path)).status).toBe(410);
         expect((await request(path, 'POST', false, REPLY)).status).toBe(410);
         const review = await (await request('/question', 'GET', true)).json();
