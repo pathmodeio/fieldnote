@@ -1,0 +1,131 @@
+name: Publish Pathmode review
+
+on:
+  # Uncomment for automatic publication where your Actions event policy permits it.
+  # pull_request_target:
+  #   types: [opened, reopened, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: number
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: pathmode-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.server_url == 'https://github.com' && (github.event_name == 'pull_request_target' || github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      # Run only this trusted workflow code. Never check out or execute PR contents in this job.
+      - name: Fetch and publish the stored review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PATHMODE_REVIEW_API_KEY: ${{ secrets.PATHMODE_REVIEW_API_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFile } from 'node:fs/promises';
+          import { setTimeout as sleep } from 'node:timers/promises';
+
+          const event = JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const pr = Number(event.pull_request?.number ?? event.inputs?.pr_number);
+          const repo = process.env.GITHUB_REPOSITORY;
+          if (!Number.isSafeInteger(pr) || pr < 1 || !/^[a-z0-9-]+\/[a-z0-9._-]+$/i.test(repo ?? '')) {
+            throw new Error('Expected a pull request in this repository.');
+          }
+          if (!process.env.PATHMODE_REVIEW_API_KEY || !process.env.GITHUB_TOKEN) {
+            throw new Error('The workflow needs PATHMODE_REVIEW_API_KEY and GITHUB_TOKEN.');
+          }
+
+          const pull = 'https://api.github.com/repos/' + repo + '/pulls/' + pr;
+          const github = async (url, method = 'GET', body) => {
+            const response = await fetch(url, {
+              method,
+              headers: {
+                Authorization: 'Bearer ' + process.env.GITHUB_TOKEN,
+                Accept: 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2026-03-10',
+                'Content-Type': 'application/json',
+              },
+              body: body === undefined ? undefined : JSON.stringify(body),
+              redirect: 'error',
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!response.ok) throw new Error('GitHub ' + method + ' returned HTTP ' + response.status);
+            return response;
+          };
+          const currentPull = () => github(pull).then(response => response.json());
+          const initial = await currentPull();
+          const head = initial.head?.sha;
+          if (!/^[a-f0-9]{40}$/.test(head ?? '')) throw new Error('GitHub did not return a full PR head SHA.');
+          if (initial.state !== 'open' || (event.pull_request && event.pull_request.head.sha !== head)) {
+            console.log('The triggering PR head is no longer open and current.');
+            process.exit(0);
+          }
+
+          const reviewUrl = new URL('https://pathmode.io/api/v1/github/premerge-review-artifact');
+          reviewUrl.search = new URLSearchParams({ repo: initial.base.repo.full_name, pr: String(pr), head });
+          let review;
+          for (let attempt = 0; attempt < 30; attempt++) {
+            const response = await fetch(reviewUrl, {
+              headers: { Authorization: 'Bearer ' + process.env.PATHMODE_REVIEW_API_KEY },
+              redirect: 'error',
+              signal: AbortSignal.timeout(10000),
+            });
+            if (response.status === 200) {
+              review = await response.json();
+              break;
+            }
+            if (response.status !== 202) throw new Error('Pathmode returned HTTP ' + response.status);
+            if (attempt < 29) await sleep(10000);
+          }
+          if (!review) {
+            console.log('No finished stored Pathmode review appeared for this commit.');
+            process.exit(0);
+          }
+          if (review.repo !== initial.base.repo.full_name || review.prNumber !== pr || review.headSha !== head ||
+              typeof review.markdown !== 'string' || !review.markdown.trim()) {
+            throw new Error('Pathmode returned a review for a different PR or commit, or an empty artifact.');
+          }
+
+          const name = 'Pathmode stored pre-merge review';
+          const artifacts = pull + '/artifacts';
+          let identical = false;
+          for (let page = 1; ; page++) {
+            const response = await github(artifacts + '?per_page=100&page=' + page);
+            const list = await response.json();
+            identical = list.some(artifact =>
+              artifact.name === name && artifact.creator?.login === 'github-actions[bot]' &&
+              artifact.commit_oid === head && artifact.body === review.markdown
+            );
+            if (identical || !response.headers.get('link')?.includes('rel="next"')) break;
+          }
+
+          const latest = await currentPull();
+          if (latest.state !== 'open' || latest.head.sha !== head) {
+            console.log('The PR moved while waiting for the stored review.');
+            process.exit(0);
+          }
+          if (identical) {
+            console.log('The stored review artifact is already current.');
+            process.exit(0);
+          }
+
+          const response = await github(artifacts + '/' + encodeURIComponent(name), 'PUT', {
+            type: 'generic',
+            commit_oid: head,
+            body: review.markdown,
+          });
+          const saved = await response.json();
+          if (saved.commit_oid !== head || !Number.isSafeInteger(saved.number)) {
+            throw new Error('GitHub did not confirm the artifact at the reviewed commit.');
+          }
+          console.log('Stored review artifact: https://github.com/' + repo + '/pull/' + pr + '/artifacts/' + saved.number);
+          JS
