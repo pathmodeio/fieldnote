@@ -1,4 +1,4 @@
-const LINK_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
+const LINK_LIFETIME_MS = 31 * 24 * 60 * 60 * 1000;
 
 interface GuestAnswer {
     id: string;
